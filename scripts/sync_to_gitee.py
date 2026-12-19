@@ -566,6 +566,95 @@ def build_fedfunds_csv():
     return _rows_to_csv(merged.items(), ['date', 'effr'], '%.3f')
 
 
+# ============ 信用利差（ICE BofA OAS，美股风险温度计数据链） ============
+CREDIT_SERIES = [
+    ('hy_oas', 'BAMLH0A0HYM2'),    # 高收益债 OAS（主指标）
+    ('bb_oas', 'BAMLH0A1HYBB'),    # BB 级 OAS
+    ('bbb_oas', 'BAMLCOA4CBBB'),   # BBB 级 OAS
+    ('ccc_oas', 'BAMLH0A3HYC'),    # CCC 级 OAS
+]
+
+
+def fetch_fred_wide(series_map, start=None):
+    """FRED 多序列宽表（一次请求）→ dict{date: {col: value}}；缺失值 '.' 跳过。"""
+    ids = ','.join(sid for _n, sid in series_map)
+    text = download(FRED_CSV_URL % (ids, start or '1996-01-01'),
+                    min_size=500).decode('utf-8-sig')
+    rows = {}
+    for row in csv.DictReader(io.StringIO(text)):
+        d = row.get('observation_date') or row.get('DATE') or row.get('date')
+        if not d:
+            continue
+        d = _norm_date(d)
+        rec = rows.setdefault(d, {})
+        for name, sid in series_map:
+            v = row.get(sid)
+            if v in (None, '', '.'):
+                continue
+            try:
+                rec[name] = float(v)
+            except (ValueError, TypeError):
+                continue
+    rows = dict((d, r) for d, r in rows.items() if r)
+    if not rows:
+        raise RuntimeError('FRED 信用利差宽表解析为空')
+    dates = sorted(rows)
+    print('  FRED 信用利差: %d 行 (%s ~ %s)' % (len(dates), dates[0], dates[-1]))
+    return rows
+
+
+def _load_local_wide(path, cols):
+    """读取仓库内已有宽表 CSV → dict{date: {col: float}}；文件不存在返回 {}。"""
+    if not os.path.exists(path):
+        return {}
+    out = {}
+    with open(path, 'r', encoding='utf-8-sig', newline='') as f:
+        for row in csv.DictReader(f):
+            d = (row.get('date') or row.get('Date') or '').strip()
+            if not d:
+                continue
+            rec = {}
+            for c in cols:
+                v = row.get(c)
+                if v in (None, '', '.'):
+                    continue
+                try:
+                    rec[c] = float(v)
+                except (TypeError, ValueError):
+                    continue
+            if rec:
+                out[_norm_date(d)] = rec
+    if out:
+        print('  本地基线 %s: %d 行 (%s ~ %s)' % (path, len(out), min(out), max(out)))
+    return out
+
+
+def build_credit_spread_csv():
+    """FRED 多序列 → credit_spread_history.csv（date,hy_oas,bb_oas,bbb_oas,ccc_oas）。
+    增量模式只抓最近窗口并合并本地基线；FRED 失败则保留基线原样输出。"""
+    cols = [n for n, _sid in CREDIT_SERIES]
+    base = {} if FULL_SYNC else _load_local_wide('credit_spread_history.csv', cols)
+    start = None if not base else _since()
+    merged = dict(base)
+    try:
+        for d, rec in fetch_fred_wide(CREDIT_SERIES, start).items():
+            merged.setdefault(d, {}).update(rec)
+    except Exception as e:
+        if not merged:
+            raise
+        print('  [WARN] FRED 信用利差失败: %s，沿用本地基线' % e)
+
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(['date'] + cols)
+    for d in sorted(merged):
+        rec = merged[d]
+        w.writerow([d] + [('%.3f' % rec[n]) if n in rec else '' for n in cols])
+    content = buf.getvalue().encode('utf-8')
+    print('  信用利差合并完成: %d 行 (%s ~ %s)' % (len(merged), min(merged), max(merged)))
+    return content
+
+
 # ============ Gitee 推送 ============
 def gitee_get_sha(path):
     """读取 Gitee 上已有文件的 sha 和内容；文件不存在返回 (None, None)"""
@@ -662,6 +751,18 @@ def main():
     except Exception as e:
         ok = False
         print('[FAILED] fedfunds_history.csv: %s' % e)
+
+    # 6. credit_spread_history.csv —— FRED 信用利差（ICE BofA OAS）多序列宽表
+    try:
+        content = build_credit_spread_csv()
+        with open('credit_spread_history.csv', 'wb') as f:
+            f.write(content)
+        status = gitee_push('credit_spread_history.csv', content)
+        print('[%s] credit_spread_history.csv ← FRED BAML OAS (%d bytes)'
+              % (status, len(content)))
+    except Exception as e:
+        ok = False
+        print('[FAILED] credit_spread_history.csv: %s' % e)
 
     sys.exit(0 if ok else 1)
 
