@@ -71,6 +71,9 @@ SINA_GOLD_URL = ('https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var%2
                  'GlobalFuturesService.getGlobalFuturesDailyKLine?symbol=GC')
 # FRED CSV（Actions 境外节点可达，cosd 指定起始日以支持增量）：DGS2=2年期美债, DFF=联邦基金有效利率
 FRED_CSV_URL = 'https://fred.stlouisfed.org/graph/fredgraph.csv?id=%s&cosd=%s'
+# FRED 官方 API（可选：配置 GitHub Secret FRED_API_KEY 后作为 graph 超时的备用通道）
+FRED_API_URL = 'https://api.stlouisfed.org/fred/series/observations'
+FRED_API_KEY = os.environ.get('FRED_API_KEY', '').strip()
 # 美国财政部每日国债收益率曲线（FRED 失败时兜底）
 TREASURY_CSV_URL = ('https://home.treasury.gov/resource-center/data-chart-center/interest-rates/'
                     'daily-treasury-rates.csv/%d/all?type=daily_treasury_yield_curve'
@@ -185,14 +188,25 @@ def build_fear_greed_csv():
 
 
 # ============ 通用下载 ============
-def download(url, min_size=1000):
-    """下载上游文件，返回 bytes；失败抛异常"""
-    r = requests.get(url, headers=HEADERS, timeout=60)
-    r.raise_for_status()
-    content = r.content
-    if len(content) < min_size:
-        raise ValueError('内容过短（%d bytes），疑似上游异常: %s' % (len(content), url))
-    return content
+def download(url, min_size=1000, attempts=1, timeout=60):
+    """下载上游文件，返回 bytes；超时/连接异常/5xx 按 attempts 重试（指数退避）。"""
+    last_err = None
+    for i in range(max(1, attempts)):
+        try:
+            r = requests.get(url, headers=HEADERS, timeout=timeout)
+            if r.status_code >= 500:
+                raise requests.HTTPError('HTTP %d: %s' % (r.status_code, url))
+            r.raise_for_status()
+            content = r.content
+            if len(content) < min_size:
+                raise ValueError('内容过短（%d bytes），疑似上游异常: %s'
+                                 % (len(content), url))
+            return content
+        except Exception as e:
+            last_err = e
+            if i + 1 < attempts:
+                time.sleep(3 * (i + 1))
+    raise last_err
 
 
 # ============ VIX（多源合并，解决官方文件更新偏晚） ============
@@ -475,7 +489,7 @@ def fetch_fred_series(series_id, start=None):
     """FRED 单序列 CSV → list[(date, value)]；缺失值 '.' 自动跳过。
     start 指定起始日（增量），None 时从 2015-01-01 全量拉取。"""
     text = download(FRED_CSV_URL % (series_id, start or '2015-01-01'),
-                    min_size=200).decode('utf-8-sig')
+                    min_size=200, attempts=2, timeout=45).decode('utf-8-sig')
     rows = []
     for row in csv.DictReader(io.StringIO(text)):
         d = row.get('observation_date') or row.get('DATE') or row.get('date')
@@ -575,17 +589,17 @@ CREDIT_SERIES = [
 ]
 
 
-def fetch_fred_wide(series_map, start=None):
-    """FRED 多序列宽表（一次请求）→ dict{date: {col: value}}；缺失值 '.' 跳过。"""
-    ids = ','.join(sid for _n, sid in series_map)
-    text = download(FRED_CSV_URL % (ids, start or '1996-01-01'),
-                    min_size=500).decode('utf-8-sig')
+def _parse_fred_wide(text, series_map):
+    """FRED 宽表 CSV 文本 → dict{date: {col: float}}；缺失值 '.' 跳过。"""
     rows = {}
     for row in csv.DictReader(io.StringIO(text)):
         d = row.get('observation_date') or row.get('DATE') or row.get('date')
         if not d:
             continue
-        d = _norm_date(d)
+        try:
+            d = _norm_date(d)
+        except ValueError:
+            continue
         rec = rows.setdefault(d, {})
         for name, sid in series_map:
             v = row.get(sid)
@@ -595,12 +609,100 @@ def fetch_fred_wide(series_map, start=None):
                 rec[name] = float(v)
             except (ValueError, TypeError):
                 continue
-    rows = dict((d, r) for d, r in rows.items() if r)
+    return dict((d, r) for d, r in rows.items() if r)
+
+
+def _fetch_fred_graph(series_map, start=None, timeout=45):
+    """FRED graph 宽表（一次请求多序列，3 次重试）。"""
+    ids = ','.join(sid for _n, sid in series_map)
+    url = FRED_CSV_URL % (ids, start or '1996-01-01')
+    text = download(url, min_size=500, attempts=3, timeout=timeout).decode('utf-8-sig')
+    rows = _parse_fred_wide(text, series_map)
     if not rows:
-        raise RuntimeError('FRED 信用利差宽表解析为空')
+        raise RuntimeError('graph 宽表解析为空')
     dates = sorted(rows)
-    print('  FRED 信用利差: %d 行 (%s ~ %s)' % (len(dates), dates[0], dates[-1]))
+    print('  FRED graph: %d 行 (%s ~ %s)' % (len(dates), dates[0], dates[-1]))
     return rows
+
+
+def _fetch_fred_graph_chunked(series_map, start_year=1996):
+    """graph 按年分片：单次响应极小，规避全量请求读超时（首次建仓用）。"""
+    ids = ','.join(sid for _n, sid in series_map)
+    end_year = datetime.now(timezone.utc).year
+    out = {}
+    fails = 0
+    for y in range(start_year, end_year + 1):
+        url = (FRED_CSV_URL % (ids, '%d-01-01' % y)) + '&coed=%d-12-31' % y
+        try:
+            text = download(url, min_size=100, attempts=1, timeout=25).decode('utf-8-sig')
+            for d, rec in _parse_fred_wide(text, series_map).items():
+                out.setdefault(d, {}).update(rec)
+            fails = 0
+        except Exception as e:
+            fails += 1
+            print('  [WARN] FRED %d 年分片失败: %s' % (y, e))
+            if fails >= 3:
+                print('  [WARN] 连续 3 年分片失败，停止分片拉取')
+                break
+    if not out:
+        raise RuntimeError('graph 分片全部失败')
+    dates = sorted(out)
+    print('  FRED graph 分片: %d 行 (%s ~ %s)' % (len(dates), dates[0], dates[-1]))
+    return out
+
+
+def _fetch_fred_api_wide(series_map, start=None):
+    """FRED 官方 API（需 FRED_API_KEY）：逐序列请求后拼成宽表。"""
+    if not FRED_API_KEY:
+        raise RuntimeError('未配置 FRED_API_KEY')
+    out = {}
+    for name, sid in series_map:
+        params = {'series_id': sid, 'api_key': FRED_API_KEY, 'file_type': 'json',
+                  'observation_start': start or '1996-01-01'}
+        r = requests.get(FRED_API_URL, headers=HEADERS, params=params, timeout=45)
+        r.raise_for_status()
+        obs = (r.json() or {}).get('observations') or []
+        cnt = 0
+        for ob in obs:
+            v = ob.get('value')
+            if v in (None, '', '.'):
+                continue
+            try:
+                out.setdefault(_norm_date(ob['date']), {})[name] = float(v)
+            except (ValueError, TypeError, KeyError):
+                continue
+            cnt += 1
+        print('  FRED API %s: %d 行' % (sid, cnt))
+    if not out:
+        raise RuntimeError('API 返回为空')
+    dates = sorted(out)
+    print('  FRED API 合并: %d 行 (%s ~ %s)' % (len(dates), dates[0], dates[-1]))
+    return out
+
+
+def fetch_fred_wide(series_map, start=None):
+    """FRED 多序列宽表 → dict{date: {col: value}}。
+    降级链：graph 一次请求（3 次重试）→ FRED API（配了 FRED_API_KEY 才走）→
+    首次建仓（无基线）按年分片。"""
+    errors = []
+    try:
+        return _fetch_fred_graph(series_map, start)
+    except Exception as e:
+        errors.append('graph: %s' % e)
+        print('  [WARN] FRED graph 失败: %s' % e)
+    if FRED_API_KEY:
+        try:
+            return _fetch_fred_api_wide(series_map, start)
+        except Exception as e:
+            errors.append('api: %s' % e)
+            print('  [WARN] FRED API 失败: %s' % e)
+    if start is None:
+        try:
+            return _fetch_fred_graph_chunked(series_map)
+        except Exception as e:
+            errors.append('chunked: %s' % e)
+            print('  [WARN] FRED 分片失败: %s' % e)
+    raise RuntimeError('FRED 全部失败 → %s' % '；'.join(errors))
 
 
 def _load_local_wide(path, cols):
@@ -763,6 +865,7 @@ def main():
     except Exception as e:
         ok = False
         print('[FAILED] credit_spread_history.csv: %s' % e)
+        print('         排查：FRED 偶发读超时可用 GitHub Secret 配 FRED_API_KEY（免费）作备用通道')
 
     sys.exit(0 if ok else 1)
 
