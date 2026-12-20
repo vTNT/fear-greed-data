@@ -584,7 +584,7 @@ def build_fedfunds_csv():
 CREDIT_SERIES = [
     ('hy_oas', 'BAMLH0A0HYM2'),    # 高收益债 OAS（主指标）
     ('bb_oas', 'BAMLH0A1HYBB'),    # BB 级 OAS
-    ('bbb_oas', 'BAMLCOA4CBBB'),   # BBB 级 OAS
+    ('bbb_oas', 'BAMLC0A4CBBB'),   # BBB 级 OAS（注意是数字 0，不是字母 O）
     ('ccc_oas', 'BAMLH0A3HYC'),    # CCC 级 OAS
 ]
 
@@ -625,13 +625,13 @@ def _fetch_fred_graph(series_map, start=None, timeout=45):
     return rows
 
 
-def _fetch_fred_graph_chunked(series_map, start_year=1996):
-    """graph 按年分片：单次响应极小，规避全量请求读超时（首次建仓用）。"""
+def _fetch_fred_graph_chunked(series_map, years_back=4):
+    """graph 按年分片：单次响应极小，规避全量读超时（FRED 现只提供近 3 年，故只跑最近几年）。"""
     ids = ','.join(sid for _n, sid in series_map)
     end_year = datetime.now(timezone.utc).year
     out = {}
     fails = 0
-    for y in range(start_year, end_year + 1):
+    for y in range(end_year - years_back, end_year + 1):
         url = (FRED_CSV_URL % (ids, '%d-01-01' % y)) + '&coed=%d-12-31' % y
         try:
             text = download(url, min_size=100, attempts=1, timeout=25).decode('utf-8-sig')
@@ -658,10 +658,15 @@ def _fetch_fred_api_wide(series_map, start=None):
     out = {}
     for name, sid in series_map:
         params = {'series_id': sid, 'api_key': FRED_API_KEY, 'file_type': 'json',
-                  'observation_start': start or '1996-01-01'}
-        r = requests.get(FRED_API_URL, headers=HEADERS, params=params, timeout=45)
-        r.raise_for_status()
-        obs = (r.json() or {}).get('observations') or []
+                  'observation_start': start or '1996-01-01', 'limit': 100000}
+        try:
+            r = requests.get(FRED_API_URL, headers=HEADERS, params=params, timeout=45)
+            r.raise_for_status()
+            obs = (r.json() or {}).get('observations') or []
+        except Exception as e:
+            # 单序列失败（如代码写错 400）不影响其它序列
+            print('  [WARN] FRED API %s 失败（跳过该序列）: %s' % (sid, e))
+            continue
         cnt = 0
         for ob in obs:
             v = ob.get('value')
@@ -682,20 +687,20 @@ def _fetch_fred_api_wide(series_map, start=None):
 
 def fetch_fred_wide(series_map, start=None):
     """FRED 多序列宽表 → dict{date: {col: value}}。
-    降级链：graph 一次请求（3 次重试）→ FRED API（配了 FRED_API_KEY 才走）→
-    首次建仓（无基线）按年分片。"""
+    降级链：配了 FRED_API_KEY 优先走官方 API（Actions 节点上 graph 常读超时）→
+    graph 一次请求（3 次重试）→ 首次建仓（无基线）按年分片。"""
     errors = []
-    try:
-        return _fetch_fred_graph(series_map, start)
-    except Exception as e:
-        errors.append('graph: %s' % e)
-        print('  [WARN] FRED graph 失败: %s' % e)
     if FRED_API_KEY:
         try:
             return _fetch_fred_api_wide(series_map, start)
         except Exception as e:
             errors.append('api: %s' % e)
-            print('  [WARN] FRED API 失败: %s' % e)
+            print('  [WARN] FRED API 失败: %s，回退 graph' % e)
+    try:
+        return _fetch_fred_graph(series_map, start)
+    except Exception as e:
+        errors.append('graph: %s' % e)
+        print('  [WARN] FRED graph 失败: %s' % e)
     if start is None:
         try:
             return _fetch_fred_graph_chunked(series_map)
