@@ -769,6 +769,61 @@ def _load_local_wide(path, cols):
     return out
 
 
+def _parse_fred_txt(text):
+    """解析 FRED data/*.txt（表头 + 'YYYY-MM-DD   value' 行）→ dict{date: value}。"""
+    out = {}
+    for line in (text or '').splitlines():
+        m = re.match(r'^\s*(\d{4}-\d{2}-\d{2})\s+(-?\d+(?:\.\d+)?)\s*$', line)
+        if not m:
+            continue
+        out[m.group(1)] = float(m.group(2))
+    return out
+
+
+def _fetch_wayback_credit(series_map, start, cutoff):
+    """从 Internet Archive 取 FRED 截断前的归档 CSV/TXT，用于补齐长历史（尽力而为）。"""
+    out = {}
+    for name, sid in series_map:
+        got = {}
+        for url in (
+            'https://web.archive.org/web/20250901id_/https://fred.stlouisfed.org/data/%s.txt' % sid,
+            'https://web.archive.org/web/20250901id_/https://fred.stlouisfed.org/graph/fredgraph.csv?id=%s' % sid,
+        ):
+            try:
+                raw = download(url, min_size=500, attempts=1, timeout=30).decode('utf-8-sig', 'ignore')
+            except Exception as e:
+                print('  [WARN] Wayback %s 失败: %s' % (sid, e))
+                continue
+            rows = _parse_fred_txt(raw)
+            if not rows:
+                wide = _parse_fred_wide(raw, [(name, sid)])
+                rows = dict((d, r.get(name)) for d, r in wide.items() if r.get(name) is not None)
+            got = dict((d, v) for d, v in rows.items()
+                       if v is not None and start <= d < cutoff)
+            if got:
+                print('  Wayback %s: %d 行（早于 %s，最早 %s）'
+                      % (sid, len(got), cutoff, min(got)))
+                for d, v in got.items():
+                    out.setdefault(d, {})[name] = float(v)
+                break
+        if not got:
+            print('  [WARN] Wayback %s 无可用归档' % sid)
+    return out
+
+
+def _merge_older(merged, src):
+    """把 src 中比 merged 最早日期更早的行并进 merged，返回新增行数。"""
+    if not src or not merged:
+        return 0
+    oldest = min(merged)
+    added = 0
+    for d, rec in src.items():
+        if d < oldest:
+            merged.setdefault(d, {}).update(rec)
+            added += 1
+    return added
+
+
 def build_credit_spread_csv():
     """FRED 多序列 → credit_spread_history.csv（date,hy_oas,bb_oas,bbb_oas,ccc_oas）。
     增量模式只抓最近窗口并合并本地基线；FRED 失败则保留基线原样输出。"""
@@ -785,20 +840,22 @@ def build_credit_spread_csv():
         print('  [WARN] FRED 信用利差失败: %s，沿用本地基线' % e)
 
     start_date = '%d-01-01' % CREDIT_START_YEAR
-    # FRED 现只留近 3 年：用截断前的 vintage 补一次长历史（有 key 才会走）
-    if merged and FRED_API_KEY and min(merged) > start_date:
-        oldest = min(merged)
-        for vintage in ('2025-12-31', '2025-06-30', '2024-12-31'):
-            old = _fetch_fred_api_vintage(CREDIT_SERIES, vintage, start_date)
-            added = 0
-            for d, rec in old.items():
-                if d < oldest:
-                    merged.setdefault(d, {}).update(rec)
-                    added += 1
+    # FRED 现在连 ALFRED vintage 都只剩近 3 年；先试 vintage，再试 Wayback 归档
+    if merged and min(merged) > start_date:
+        if FRED_API_KEY:
+            added = _merge_older(merged, _fetch_fred_api_vintage(
+                CREDIT_SERIES, '2025-12-31', start_date))
             if added:
-                print('  历史补齐 @vintage %s: +%d 行（最早 %s）'
-                      % (vintage, added, min(merged)))
-                break
+                print('  历史补齐 @vintage 2025-12-31: +%d 行（最早 %s）'
+                      % (added, min(merged)))
+        if min(merged) > start_date:
+            added = _merge_older(merged, _fetch_wayback_credit(
+                CREDIT_SERIES, start_date, min(merged)))
+            if added:
+                print('  历史补齐 @Wayback: +%d 行（最早 %s）' % (added, min(merged)))
+        if min(merged) > start_date:
+            print('  [INFO] 未能补到 %s：FRED/ALFRED 已截断，Wayback 无可用归档；'
+                  '当前最早 %s' % (start_date, min(merged)))
     if merged:
         merged = dict((d, r) for d, r in merged.items() if d >= start_date)
     if not merged:
