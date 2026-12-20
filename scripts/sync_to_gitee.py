@@ -587,6 +587,9 @@ CREDIT_SERIES = [
     ('bbb_oas', 'BAMLC0A4CBBB'),   # BBB 级 OAS（注意是数字 0，不是字母 O）
     ('ccc_oas', 'BAMLH0A3HYC'),    # CCC 级 OAS
 ]
+# 信用利差保留的起始年份（默认近 10 年）；FRED 自 2026-04 起只提供近 3 年，
+# 更早历史用 ALFRED vintage（realtime_start/end）补齐一次
+CREDIT_START_YEAR = int(os.environ.get('CREDIT_START_YEAR', '2016'))
 
 
 def _parse_fred_wide(text, series_map):
@@ -685,6 +688,36 @@ def _fetch_fred_api_wide(series_map, start=None):
     return out
 
 
+def _fetch_fred_api_vintage(series_map, vintage_date, start):
+    """取某个历史 vintage（ALFRED 机制）的序列，用于补齐 FRED 2026-04 截断前的长历史。"""
+    out = {}
+    for name, sid in series_map:
+        params = {
+            'series_id': sid, 'api_key': FRED_API_KEY, 'file_type': 'json',
+            'realtime_start': vintage_date, 'realtime_end': vintage_date,
+            'observation_start': start or '1996-01-01', 'limit': 100000,
+        }
+        try:
+            r = requests.get(FRED_API_URL, headers=HEADERS, params=params, timeout=45)
+            r.raise_for_status()
+            obs = (r.json() or {}).get('observations') or []
+        except Exception as e:
+            print('  [WARN] FRED vintage %s @%s 失败: %s' % (sid, vintage_date, e))
+            continue
+        cnt = 0
+        for ob in obs:
+            v = ob.get('value')
+            if v in (None, '', '.'):
+                continue
+            try:
+                out.setdefault(_norm_date(ob['date']), {})[name] = float(v)
+            except (ValueError, TypeError, KeyError):
+                continue
+            cnt += 1
+        print('  FRED vintage %s @%s: %d 行' % (sid, vintage_date, cnt))
+    return out
+
+
 def fetch_fred_wide(series_map, start=None):
     """FRED 多序列宽表 → dict{date: {col: value}}。
     降级链：配了 FRED_API_KEY 优先走官方 API（Actions 节点上 graph 常读超时）→
@@ -750,6 +783,26 @@ def build_credit_spread_csv():
         if not merged:
             raise
         print('  [WARN] FRED 信用利差失败: %s，沿用本地基线' % e)
+
+    start_date = '%d-01-01' % CREDIT_START_YEAR
+    # FRED 现只留近 3 年：用截断前的 vintage 补一次长历史（有 key 才会走）
+    if merged and FRED_API_KEY and min(merged) > start_date:
+        oldest = min(merged)
+        for vintage in ('2025-12-31', '2025-06-30', '2024-12-31'):
+            old = _fetch_fred_api_vintage(CREDIT_SERIES, vintage, start_date)
+            added = 0
+            for d, rec in old.items():
+                if d < oldest:
+                    merged.setdefault(d, {}).update(rec)
+                    added += 1
+            if added:
+                print('  历史补齐 @vintage %s: +%d 行（最早 %s）'
+                      % (vintage, added, min(merged)))
+                break
+    if merged:
+        merged = dict((d, r) for d, r in merged.items() if d >= start_date)
+    if not merged:
+        raise RuntimeError('无可用数据（起始年 %d）' % CREDIT_START_YEAR)
 
     buf = io.StringIO()
     w = csv.writer(buf)
