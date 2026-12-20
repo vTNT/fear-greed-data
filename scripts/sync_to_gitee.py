@@ -758,10 +758,26 @@ def build_credit_spread_csv():
 
 
 # ============ Gitee 推送 ============
+def _gitee_request(method, url, attempts=3, **kwargs):
+    """Gitee 请求重试：DNS/连接抖动与 5xx 按 attempts 退避重试（Actions 节点偶发解析失败）。"""
+    last_err = None
+    for i in range(max(1, attempts)):
+        try:
+            r = requests.request(method, url, **kwargs)
+            if r.status_code >= 500:
+                raise requests.HTTPError('HTTP %d: %s' % (r.status_code, url))
+            return r
+        except Exception as e:
+            last_err = e
+            if i + 1 < attempts:
+                time.sleep(3 * (i + 1))
+    raise last_err
+
+
 def gitee_get_sha(path):
     """读取 Gitee 上已有文件的 sha 和内容；文件不存在返回 (None, None)"""
-    r = requests.get(GITEE_API.format(path=path),
-                     params={'ref': GITEE_BRANCH}, timeout=30)
+    r = _gitee_request('GET', GITEE_API.format(path=path),
+                       params={'ref': GITEE_BRANCH}, timeout=30)
     if r.status_code == 404:
         return None, None
     r.raise_for_status()
@@ -789,85 +805,52 @@ def gitee_push(path, content_bytes):
     }
     if sha:
         payload['sha'] = sha
-        r = requests.put(GITEE_API.format(path=path), json=payload, timeout=60)
+        r = _gitee_request('PUT', GITEE_API.format(path=path), json=payload, timeout=60)
     else:
-        r = requests.post(GITEE_API.format(path=path), json=payload, timeout=60)
+        r = _gitee_request('POST', GITEE_API.format(path=path), json=payload, timeout=60)
     r.raise_for_status()
     return 'UPDATED' if sha else 'CREATED'
 
 
+def _sync_one(name, builder, label, failed, extra_hint=None):
+    """构建 → 写本地基线 → 推送 Gitee；单个文件失败只记录，不中断后续文件。"""
+    try:
+        content = builder()
+        with open(name, 'wb') as f:
+            f.write(content)
+        status = gitee_push(name, content)
+        print('[%s] %s ← %s (%d bytes)' % (status, name, label, len(content)))
+        return True
+    except Exception as e:
+        failed.append((name, e))
+        print('[FAILED] %s: %s' % (name, e))
+        if extra_hint:
+            print('         %s' % extra_hint)
+        return False
+
+
 def main():
-    ok = True
+    failed = []
+    _sync_one('fear-greed.csv', build_fear_greed_csv, 'CNN API', failed)
+    _sync_one('vix_history.csv', build_vix_csv, 'VIX 多源合并', failed)
+    _sync_one('gold_history.csv', build_gold_csv, 'Yahoo GC=F + Sina GC', failed)
+    _sync_one('us2y_history.csv', build_us2y_csv, 'FRED DGS2', failed)
+    _sync_one('fedfunds_history.csv', build_fedfunds_csv, 'FRED DFF', failed)
+    _sync_one('credit_spread_history.csv', build_credit_spread_csv, 'FRED BAML OAS', failed,
+              extra_hint='排查：FRED 读超时可在 GitHub Secret 配 FRED_API_KEY（免费）走官方 API 通道')
 
-    # 1. fear-greed.csv —— CNN API 直抓 + pre-2021 归档合并
-    try:
-        content = build_fear_greed_csv()
-        with open('fear-greed.csv', 'wb') as f:
-            f.write(content)
-        status = gitee_push('fear-greed.csv', content)
-        print('[%s] fear-greed.csv ← CNN API (%d bytes)' % (status, len(content)))
-    except Exception as e:
-        ok = False
-        print('[FAILED] fear-greed.csv: %s' % e)
-
-    # 2. vix_history.csv —— Yahoo(主) + CBOE(官方兜底) + Stooq 合并
-    try:
-        content = build_vix_csv()
-        with open('vix_history.csv', 'wb') as f:
-            f.write(content)
-        status = gitee_push('vix_history.csv', content)
-        print('[%s] vix_history.csv ← VIX 多源合并 (%d bytes)' % (status, len(content)))
-    except Exception as e:
-        ok = False
-        print('[FAILED] vix_history.csv: %s' % e)
-
-    # 3. gold_history.csv —— Yahoo GC=F 全量 + 新浪 GC 覆盖最近数据
-    try:
-        content = build_gold_csv()
-        with open('gold_history.csv', 'wb') as f:
-            f.write(content)
-        status = gitee_push('gold_history.csv', content)
-        print('[%s] gold_history.csv ← Yahoo GC=F + Sina GC (%d bytes)' % (status, len(content)))
-    except Exception as e:
-        ok = False
-        print('[FAILED] gold_history.csv: %s' % e)
-
-    # 4. us2y_history.csv —— FRED DGS2，财政部兜底
-    try:
-        content = build_us2y_csv()
-        with open('us2y_history.csv', 'wb') as f:
-            f.write(content)
-        status = gitee_push('us2y_history.csv', content)
-        print('[%s] us2y_history.csv ← FRED DGS2 (%d bytes)' % (status, len(content)))
-    except Exception as e:
-        ok = False
-        print('[FAILED] us2y_history.csv: %s' % e)
-
-    # 5. fedfunds_history.csv —— FRED DFF，纽约联储 EFFR 兜底
-    try:
-        content = build_fedfunds_csv()
-        with open('fedfunds_history.csv', 'wb') as f:
-            f.write(content)
-        status = gitee_push('fedfunds_history.csv', content)
-        print('[%s] fedfunds_history.csv ← FRED DFF (%d bytes)' % (status, len(content)))
-    except Exception as e:
-        ok = False
-        print('[FAILED] fedfunds_history.csv: %s' % e)
-
-    # 6. credit_spread_history.csv —— FRED 信用利差（ICE BofA OAS）多序列宽表
-    try:
-        content = build_credit_spread_csv()
-        with open('credit_spread_history.csv', 'wb') as f:
-            f.write(content)
-        status = gitee_push('credit_spread_history.csv', content)
-        print('[%s] credit_spread_history.csv ← FRED BAML OAS (%d bytes)'
-              % (status, len(content)))
-    except Exception as e:
-        ok = False
-        print('[FAILED] credit_spread_history.csv: %s' % e)
-        print('         排查：FRED 偶发读超时可用 GitHub Secret 配 FRED_API_KEY（免费）作备用通道')
-
-    sys.exit(0 if ok else 1)
+    total = 6
+    if not failed:
+        print('全部 %d 个文件同步完成' % total)
+        sys.exit(0)
+    names = '、'.join(n for n, _e in failed)
+    if len(failed) >= total:
+        print('::error title=数据同步全部失败::%s' % names)
+        sys.exit(1)
+    # 部分失败只告警：其余文件已正常推送，本地基线仍会被 Keep fork active 步骤提交
+    print('::warning title=数据同步部分失败::%s（其余 %d 个已同步）'
+          % (names, total - len(failed)))
+    sys.exit(0)
 
 
 if __name__ == '__main__':
