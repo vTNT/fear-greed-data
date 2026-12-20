@@ -589,7 +589,7 @@ CREDIT_SERIES = [
 ]
 # 信用利差保留的起始年份（默认近 10 年）；FRED 自 2026-04 起只提供近 3 年，
 # 更早历史用 ALFRED vintage（realtime_start/end）补齐一次
-CREDIT_START_YEAR = int(os.environ.get('CREDIT_START_YEAR', '2016'))
+CREDIT_START_YEAR = int(os.environ.get('CREDIT_START_YEAR', '2017'))
 
 
 def _parse_fred_wide(text, series_map):
