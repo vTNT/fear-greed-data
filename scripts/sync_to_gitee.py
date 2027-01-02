@@ -951,6 +951,9 @@ def _sync_one(name, builder, label, failed, extra_hint=None):
 MACRO_START = os.environ.get('MACRO_START_DATE', '1986-01-01')
 VALUATION_START = os.environ.get('VALUATION_START_DATE', '1971-01-29')
 MULTPL_CAPE_URL = 'https://www.multpl.com/shiller-pe/table/by-month'
+# 耶鲁 Shiller 官方 ie_data.xls（shillerdata.com 的 CDN 直链，Actions 可达）
+YALE_XLS_URL = ('https://img1.wsimg.com/blobby/go/'
+                'e5e77e0b-59d1-44d9-ab25-4763ac982e53/downloads/ie_data.xls')
 
 
 def _fetch_macro_series(series_id, start):
@@ -1056,24 +1059,94 @@ def _fetch_multpl_cape():
     return rows
 
 
-def build_cape_csv():
-    """席勒 CAPE 月度（估值因子）。抓取失败时沿用基线，不清空历史。"""
+def _fetch_yale():
+    """耶鲁 Shiller ie_data.xls → {'cape': [...], 'sp': [...]}。
+    CAPE 在第 13 列（索引 12），日期为 '1871.01' 十进制年月。"""
+    import tempfile
+    import bisect  # noqa: F401
     try:
-        rows = _fetch_multpl_cape()
+        import xlrd
+    except ImportError:
+        raise RuntimeError('缺少 xlrd（workflow 需 pip install xlrd）')
+    raw = download(YALE_XLS_URL, min_size=100000, attempts=2, timeout=120)
+    fd, tmp = tempfile.mkstemp(suffix='.xls')
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(raw)
+        wb = xlrd.open_workbook(tmp)
+        # 第 1 个 sheet 是封面（1×1），数据在名为 Data 的 sheet（通常是最后一个）
+        names = [wb.sheet_by_index(i).name for i in range(wb.nsheets)]
+        sh = wb.sheet_by_name('Data') if 'Data' in names else wb.sheet_by_index(wb.nsheets - 1)
+        cape, sp = [], []
+        for i in range(8, sh.nrows):          # 前 8 行为表头
+            dv = sh.cell_value(i, 0)
+            try:
+                y = int(float(dv))
+                m = int(round((float(dv) - y) * 100))
+            except (ValueError, TypeError):
+                continue
+            if not (1 <= m <= 12):
+                continue
+            d = '%04d-%02d-01' % (y, m)
+            for col, box in ((12, cape), (1, sp)):
+                try:
+                    box.append((d, float(sh.cell_value(i, col))))
+                except (ValueError, TypeError):
+                    pass                        # 'NA' 等直接跳过
+        if not cape:
+            raise RuntimeError('Yale CAPE 解析为空')
+        print('  Yale: CAPE %d 行 (%s ~ %s)，S&P %d 行'
+              % (len(cape), cape[0][0], cape[-1][0], len(sp)))
+        return {'cape': cape, 'sp': sp}
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def build_cape_csv():
+    """席勒 CAPE 月度（估值因子）。耶鲁 xls 为主源，Multpl 备用，最后沿用基线。"""
+    try:
+        rows = _fetch_yale()['cape']
     except Exception as e:
-        print('  [WARN] CAPE 获取失败: %s，沿用本地基线' % e)
-        base = _load_wide('cape_history.csv', 1)
-        if not base:
-            raise
-        rows = [(d, float(v[0])) for d, v in base.items() if v and v[0]]
+        print('  [WARN] Yale CAPE 失败: %s，尝试 Multpl' % e)
+        try:
+            rows = _fetch_multpl_cape()
+        except Exception as e2:
+            base = _load_wide('cape_history.csv', 1)
+            if not base:
+                raise
+            print('  [WARN] Multpl 亦失败: %s，沿用本地基线' % e2)
+            rows = [(d, float(v[0])) for d, v in base.items() if v and v[0]]
     return _merge_wide('cape_history.csv', {'value': rows}, ['date', 'value'], 1, fmt='%.2f')
 
 
-def build_wilshire_csv():
-    """威尔希尔 5000 全市值指数 —— 巴菲特指标的分子。"""
-    rows = _fetch_macro_series('WILL5000IND', _macro_start(VALUATION_START))
-    return _merge_wide('wilshire5000_history.csv', {'value': rows},
-                       ['date', 'value'], 1, fmt='%.2f')
+def build_buffett_csv():
+    """巴菲特指标代理 = S&P500(耶鲁月度) / GDP(季度, 取不晚于当月最近一期) × 100。
+    注意：FRED 的 WILL5000IND/WILL5000PR 已于 2024 年下架（返回 400），真实总市值
+    序列不再可得。此处退化为指数口径，仅供横向分位比较，绝对水平不可与官方
+    巴菲特指标直接对照。"""
+    import bisect
+    y = _fetch_yale()
+    gdp = dict(_fetch_macro_series('GDP', VALUATION_START))
+    gdates = sorted(gdp)
+    if not gdates:
+        raise RuntimeError('GDP 序列为空')
+    rows = []
+    for d, v in y['sp']:
+        j = bisect.bisect_right(gdates, d) - 1
+        if j < 0:
+            continue
+        g = gdp[gdates[j]]
+        if not g:
+            continue
+        rows.append((d, v / g * 100.0))
+    if not rows:
+        raise RuntimeError('巴菲特代理序列为空')
+    print('  巴菲特代理: %d 行 (%s ~ %s)' % (len(rows), rows[0][0], rows[-1][0]))
+    return _merge_wide('buffett_proxy.csv', {'value': rows},
+                       ['date', 'value'], 1, fmt='%.4f')
 
 
 def build_gdp_csv():
@@ -1133,7 +1206,8 @@ def main():
               extra_hint='BAA10Y 有 1986 起完整历史，不受 ICE OAS 三年截断影响')
     _sync_one('cape_history.csv', build_cape_csv, 'Multpl 席勒 CAPE', failed,
               extra_hint='Multpl 若被反爬，可改走耶鲁 ie_data.xls（需 xlrd）')
-    _sync_one('wilshire5000_history.csv', build_wilshire_csv, 'FRED WILL5000IND', failed)
+    _sync_one('buffett_proxy.csv', build_buffett_csv, 'Yale S&P / FRED GDP', failed,
+              extra_hint='WILL5000IND 已被 FRED 下架，改用指数/GDP 代理（仅分位可比）')
     _sync_one('gdp_history.csv', build_gdp_csv, 'FRED GDP（季度）', failed)
     if os.environ.get('ENABLE_SP500', '1') == '1':
         _sync_one('sp500_history.csv', build_sp500_csv, 'Stooq ^SPX + FRED SP500', failed,
