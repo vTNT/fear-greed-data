@@ -944,6 +944,182 @@ def _sync_one(name, builder, label, failed, extra_hint=None):
         return False
 
 
+# ---------------------------------------------------------------- 宏观长历史
+# FRED 自 2026-04 起对 ICE BofA OAS 做了追溯性截断（连 ALFRED vintage 也只剩近 3 年），
+# 因此 credit_spread_history.csv 无法回溯到 2008。BAA10Y 不属于 ICE OAS 序列，
+# 有 1986 年至今完整历史，用它可以绕开该限制，是信用因子的长期替代口径。
+MACRO_START = os.environ.get('MACRO_START_DATE', '1986-01-01')
+VALUATION_START = os.environ.get('VALUATION_START_DATE', '1971-01-29')
+MULTPL_CAPE_URL = 'https://www.multpl.com/shiller-pe/table/by-month'
+
+
+def _fetch_macro_series(series_id, start):
+    """仅本扩展模块使用：API 优先、graph 兜底的单序列取数。
+    刻意不复用 fetch_fred_series，避免改动既有序列（us2y / fedfunds）的取数路径。"""
+    if FRED_API_KEY:
+        try:
+            wide = _fetch_fred_api_wide([('v', series_id)], start)
+            rows = sorted((d, r['v']) for d, r in wide.items() if r.get('v') is not None)
+            if rows:
+                print('  FRED %s (API): %d 行 (%s ~ %s)'
+                      % (series_id, len(rows), rows[0][0], rows[-1][0]))
+                return rows
+            raise RuntimeError('API 返回为空')
+        except Exception as e:
+            print('  [WARN] FRED API %s 失败: %s，回退 graph' % (series_id, e))
+    return fetch_fred_series(series_id, start)
+
+
+def _macro_start(full_start):
+    """增量窗口起点；SYNC_FULL=1 或每周一时全量重建（与 VIX 的每周校准同一思路）。"""
+    if FULL_SYNC or datetime.now(timezone.utc).weekday() == 0:
+        return full_start
+    return _since(INCR_WINDOW_DAYS)
+
+
+def _load_wide(path, ncol):
+    """读本地宽表基线 → {date: [v1..vN]}；空串原样保留，不填补。"""
+    out = {}
+    if not os.path.exists(path):
+        return out
+    try:
+        with open(path, newline='', encoding='utf-8') as f:
+            rd = csv.reader(f)
+            next(rd, None)
+            for row in rd:
+                if not row or not row[0]:
+                    continue
+                out[_norm_date(row[0])] = (row[1:] + [''] * ncol)[:ncol]
+    except Exception as e:
+        print('  [WARN] 读取基线 %s 失败: %s' % (path, e))
+    return out
+
+
+def _merge_wide(path, series, header, ncol, fmt='%.3f'):
+    """series: {列名: [(date, float)]}；与本地基线按日期合并，新抓值覆盖同日旧值。
+    某日若所有列都为空则丢弃，避免产生空行。"""
+    base = _load_wide(path, ncol)
+    for i, col in enumerate(header[1:]):
+        for d, v in series.get(col, []):
+            base.setdefault(d, [''] * ncol)[i] = fmt % v
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(header)
+    kept = 0
+    for d in sorted(base):
+        if not any(x != '' for x in base[d]):
+            continue
+        w.writerow([d] + base[d])
+        kept += 1
+    print('  %s: %d 行 (%.1f KB)' % (path, kept, len(buf.getvalue()) / 1024.0))
+    return buf.getvalue().encode('utf-8')
+
+
+def build_treasury_csv():
+    """10Y / 2Y / 10Y-2Y / BAA10Y 日频，默认 1986 起（BAA10Y 最早可得）。"""
+    start = _macro_start(MACRO_START)
+    print('  [treasury] 抓取起点 %s' % start)
+    got = {}
+    for col, sid in (('us10y', 'DGS10'), ('us2y', 'DGS2'),
+                     ('t10y2y', 'T10Y2Y'), ('baa10y', 'BAA10Y')):
+        try:
+            got[col] = _fetch_macro_series(sid, start)
+        except Exception as e:
+            print('  [WARN] FRED %s 失败: %s' % (sid, e))
+            got[col] = []
+    if not any(got.values()):
+        raise RuntimeError('treasury 四个序列全部抓取失败')
+    if not got['t10y2y'] and got['us10y'] and got['us2y']:
+        d10, d2 = dict(got['us10y']), dict(got['us2y'])
+        got['t10y2y'] = sorted((d, d10[d] - d2[d]) for d in d10.keys() & d2.keys())
+        print('  T10Y2Y 由 10Y-2Y 自算: %d 行' % len(got['t10y2y']))
+    return _merge_wide('treasury_history.csv', got,
+                       ['date', 'us10y', 'us2y', 't10y2y', 'baa10y'], 4)
+
+
+def _fetch_multpl_cape():
+    """Multpl 席勒 CAPE 月度表 → [(date, value)]；纯正则解析，不引入新依赖。"""
+    html = download(MULTPL_CAPE_URL, min_size=5000, attempts=2, timeout=60)
+    html = html.decode('utf-8', 'ignore')
+    rows = []
+    for m in re.finditer(
+            r'([A-Z][a-z]{2})\s+(\d{1,2}),\s*(\d{4})</td>\s*<td[^>]*>\s*([\d.,]+)', html):
+        try:
+            d = datetime.strptime('%s %s %s' % m.group(1, 2, 3), '%b %d %Y').date().isoformat()
+            rows.append((d, float(m.group(4).replace(',', ''))))
+        except ValueError:
+            continue
+    if not rows:
+        raise RuntimeError('Multpl CAPE 解析为空')
+    rows.sort()
+    print('  CAPE: %d 行 (%s ~ %s)' % (len(rows), rows[0][0], rows[-1][0]))
+    return rows
+
+
+def build_cape_csv():
+    """席勒 CAPE 月度（估值因子）。抓取失败时沿用基线，不清空历史。"""
+    try:
+        rows = _fetch_multpl_cape()
+    except Exception as e:
+        print('  [WARN] CAPE 获取失败: %s，沿用本地基线' % e)
+        base = _load_wide('cape_history.csv', 1)
+        if not base:
+            raise
+        rows = [(d, float(v[0])) for d, v in base.items() if v and v[0]]
+    return _merge_wide('cape_history.csv', {'value': rows}, ['date', 'value'], 1, fmt='%.2f')
+
+
+def build_wilshire_csv():
+    """威尔希尔 5000 全市值指数 —— 巴菲特指标的分子。"""
+    rows = _fetch_macro_series('WILL5000IND', _macro_start(VALUATION_START))
+    return _merge_wide('wilshire5000_history.csv', {'value': rows},
+                       ['date', 'value'], 1, fmt='%.2f')
+
+
+def build_gdp_csv():
+    """名义 GDP 季度 —— 巴菲特指标的分母。季频序列变动慢，仅在周一/全量时刷新。"""
+    if not (FULL_SYNC or datetime.now(timezone.utc).weekday() == 0) \
+            and os.path.exists('gdp_history.csv'):
+        return _merge_wide('gdp_history.csv', {}, ['date', 'value'], 1, fmt='%.2f')
+    rows = _fetch_macro_series('GDP', VALUATION_START)
+    return _merge_wide('gdp_history.csv', {'value': rows}, ['date', 'value'], 1, fmt='%.2f')
+
+
+def _stooq_spx(start):
+    """Stooq ^SPX 日线（约 1927 年起，免费无 key）。start 为 None 时取全量。"""
+    url = 'https://stooq.com/q/d/l/?s=%5Espx&i=d'
+    if start:
+        url += '&d1=%s&d2=%s' % (start.replace('-', ''),
+                                 datetime.now(timezone.utc).strftime('%Y%m%d'))
+    raw = download(url, min_size=200, attempts=2, timeout=60).decode('utf-8-sig', 'ignore')
+    rows = []
+    for line in raw.splitlines():
+        p = [x.strip() for x in line.split(',')]
+        if len(p) < 5 or p[0].lower() == 'date':
+            continue
+        try:
+            rows.append((_norm_date(p[0]), float(p[4])))   # 第 5 列为收盘
+        except (ValueError, TypeError):
+            continue
+    if not rows:
+        raise RuntimeError('Stooq ^SPX 解析为空（可能触发每日次数限制）')
+    rows.sort()
+    print('  SPX (Stooq): %d 行 (%s ~ %s)' % (len(rows), rows[0][0], rows[-1][0]))
+    return rows
+
+
+def build_sp500_csv():
+    """标普 500 日线 —— UCM 趋势与乖离因子（20% 权重）。
+    主源 Stooq（长历史），失败回退 FRED SP500（仅近 10 年，靠基线合并不丢历史）。"""
+    start = _macro_start(VALUATION_START)
+    try:
+        rows = _stooq_spx(start)
+    except Exception as e:
+        print('  [WARN] Stooq ^SPX 失败: %s，回退 FRED SP500（近 10 年）' % e)
+        rows = _fetch_macro_series('SP500', start)
+    return _merge_wide('sp500_history.csv', {'value': rows}, ['date', 'value'], 1, fmt='%.2f')
+
+
 def main():
     failed = []
     _sync_one('fear-greed.csv', build_fear_greed_csv, 'CNN API', failed)
@@ -953,8 +1129,17 @@ def main():
     _sync_one('fedfunds_history.csv', build_fedfunds_csv, 'FRED DFF', failed)
     _sync_one('credit_spread_history.csv', build_credit_spread_csv, 'FRED BAML OAS', failed,
               extra_hint='排查：FRED 读超时可在 GitHub Secret 配 FRED_API_KEY（免费）走官方 API 通道')
+    _sync_one('treasury_history.csv', build_treasury_csv, 'FRED DGS10/DGS2/T10Y2Y/BAA10Y', failed,
+              extra_hint='BAA10Y 有 1986 起完整历史，不受 ICE OAS 三年截断影响')
+    _sync_one('cape_history.csv', build_cape_csv, 'Multpl 席勒 CAPE', failed,
+              extra_hint='Multpl 若被反爬，可改走耶鲁 ie_data.xls（需 xlrd）')
+    _sync_one('wilshire5000_history.csv', build_wilshire_csv, 'FRED WILL5000IND', failed)
+    _sync_one('gdp_history.csv', build_gdp_csv, 'FRED GDP（季度）', failed)
+    if os.environ.get('ENABLE_SP500', '1') == '1':
+        _sync_one('sp500_history.csv', build_sp500_csv, 'Stooq ^SPX + FRED SP500', failed,
+                  extra_hint='Stooq 有每日次数限制；失败可临时设 ENABLE_SP500=0 关闭')
 
-    total = 6
+    total = 11
     if not failed:
         print('全部 %d 个文件同步完成' % total)
         sys.exit(0)
