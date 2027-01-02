@@ -873,8 +873,9 @@ def build_credit_spread_csv():
 
 
 # ============ Gitee 推送 ============
-def _gitee_request(method, url, attempts=3, **kwargs):
-    """Gitee 请求重试：DNS/连接抖动与 5xx 按 attempts 退避重试（Actions 节点偶发解析失败）。"""
+def _gitee_request(method, url, attempts=4, **kwargs):
+    """Gitee 请求重试：DNS/连接抖动与 5xx 按 attempts 退避重试（Actions 节点偶发解析失败）。
+    5xx 多为整仓限流，退避步长取 8s（原 3s 扛不过限流窗口）。"""
     last_err = None
     for i in range(max(1, attempts)):
         try:
@@ -885,7 +886,7 @@ def _gitee_request(method, url, attempts=3, **kwargs):
         except Exception as e:
             last_err = e
             if i + 1 < attempts:
-                time.sleep(3 * (i + 1))
+                time.sleep(8 * (i + 1))
     raise last_err
 
 
@@ -905,7 +906,9 @@ def gitee_get_sha(path):
 
 
 def gitee_push(path, content_bytes):
-    """推送单个文件到 Gitee；内容未变化则跳过。返回状态字符串"""
+    """推送单个文件到 Gitee；内容未变化则跳过。返回状态字符串。
+    每个文件前节流 2s：Gitee 对短时间密集的 contents 调用会整仓返回 5xx。"""
+    time.sleep(2)
     sha, remote_b64 = gitee_get_sha(path)
     local_b64 = base64.b64encode(content_bytes).decode('ascii')
 
